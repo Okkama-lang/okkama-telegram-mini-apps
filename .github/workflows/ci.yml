@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop, "work/**"]
+  workflow_dispatch:
+
+# Read-only token; no job needs more, and no job uses a secret or a real bot.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OKKAMA_VERSION: "0.7.5"
+
+jobs:
+  okkama:
+    name: Okkama 0.7.5 (fmt, lint, check, unit tests, clean Blade project with the sample backend, suites)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (checksum verified)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Format
+        run: okkama fmt --check src/*.ok tests/*.ok examples/*.ok
+      - name: Lint and check the package
+        run: |
+          okkama lint src/miniapps.ok
+          okkama check src/miniapps.ok
+      - name: Unit tests
+        run: okkama run -t src/miniapps.ok
+      - name: Clean Blade project; sync, check and lint every program
+        run: OKKAMA_MINIAPPS_CHECK_ONLY=1 scripts/okkama-tests.sh
+      - name: blade build of the sample backend, the suites
+        run: scripts/okkama-tests.sh
