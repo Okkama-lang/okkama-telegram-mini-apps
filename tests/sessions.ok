@@ -1,0 +1,59 @@
+module sessions_suite;
+
+// The session exchange through WebTestClient: genuine init data gets a session,
+// forged and stale data does not, and the session answers /me.
+
+import "src/sessions" take MiniAppSessions;
+import "pkg/miniapps/src/miniapps" take InitDataValidation;
+import "web/routing" take WebRoutes;
+import "web/testing" take WebTestClient;
+import "http/body" take TextBody;
+import "http/header" take Headers, Header;
+import "testing/time" take ManualClock;
+import "time/clock" take Instant;
+import "time/duration" take Duration;
+import "json" take ParsedJson;
+
+// Made with Python's hmac for the token 123456:TEST-token-for-fixtures.
+hidden object Fixture {
+    Fixture();
+
+    valid() is string {
+        "query_id=AAE1&user=%7B%22id%22%3A9%2C%22first_name%22%3A%22Ada%22%2C%22username%22%3A%22ada%22%2C%22language_code%22%3A%22en%22%7D&auth_date=1765440000&start_param=ref-7&hash=455ddaed60edb0ac6d4a1a70d453418d763419495736de9d076da8dc1cd292e2";
+    }
+}
+
+async test "init data is exchanged for a session that answers /me" {
+    let clock = ManualClock(start: Instant(origin: Duration(seconds: (1765440000 + 30).rat())));
+    defer clock.close();
+    let sessions = MiniAppSessions(
+        InitDataValidation(token: "123456:TEST-token-for-fixtures", clock: clock)
+    );
+    let client = WebTestClient(WebRoutes(sessions.routes()...));
+    let created = await client.post("/session", TextBody(text: Fixture().valid()));
+    test.is(created::Head::code, 201);
+    let answer = ParsedJson(await created.text()).root();
+    test.is(answer.get("user").int("id"), 9);
+    let token = answer.text("session");
+    test.is(token.length(), 64);
+    let me = await client.get(
+        "/me",
+        Headers(Header(name: "Authorization", value: "Bearer " + token))
+    );
+    test.is(me::Head::code, 200);
+    test.is(ParsedJson(await me.text()).root().text("username"), "ada");
+    test.is(
+        (await client.get(
+            "/me",
+            Headers(Header(name: "Authorization", value: "Bearer nope"))
+        ))::Head::code,
+        401
+    );
+    let forged = await client.post(
+        "/session",
+        TextBody(text: Fixture().valid().replace("ref-7", "ref-8"))
+    );
+    test.is(forged::Head::code, 401);
+    clock.advance(Duration(seconds: 86400.rat()));
+    test.is((await client.post("/session", TextBody(text: Fixture().valid())))::Head::code, 401);
+}

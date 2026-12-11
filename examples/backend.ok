@@ -1,0 +1,18 @@
+module backend;
+
+// The sample backend on 127.0.0.1:8080: TELEGRAM_BOT_TOKEN is the bot's token.
+// Host it apart from the Mini App's static files, behind HTTPS.
+
+import "src/sessions" take MiniAppSessions;
+import "pkg/miniapps/src/miniapps" take InitDataValidation;
+import "web/app" take WebApplication;
+import "web/routing" take WebRoutes;
+import "os/environment" take Environment;
+
+async main() is int {
+    let sessions = MiniAppSessions(
+        InitDataValidation(token: Environment().text("TELEGRAM_BOT_TOKEN"))
+    );
+    await WebApplication(WebRoutes(sessions.routes()...)).listen(address: "127.0.0.1", port: 8080);
+    0;
+}

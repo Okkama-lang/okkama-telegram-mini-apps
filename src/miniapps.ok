@@ -1,0 +1,276 @@
+module miniapps;
+
+// Server-side checks for Telegram Mini Apps (https://core.telegram.org/bots/webapps):
+// the init data a Mini App sends to its backend is accepted only when its hash
+// was made with the bot's token and it is recent.
+//
+//     let validation = InitDataValidation(token: Environment().text("TELEGRAM_BOT_TOKEN"));
+//     let init = validation.init(request_body);          // InitDataFailure when forged or stale
+//     init.user().id();
+//
+// The check follows Telegram's rule: the secret key is HMAC-SHA256 of the bot
+// token with the key "WebAppData"; the data-check-string is every received
+// field but `hash`, `key=value` sorted by key and joined by line feeds; the
+// hash must be the hex HMAC-SHA256 of that string with the secret key,
+// compared in constant time. `auth_date` must be no older than max_age (a day
+// by default) and no more than a minute in the future. The bot token lives on
+// the backend only; the Mini App's static frontend never sees it.
+
+import "url/query" take ParsedQuery;
+import "crypto/hmac" take Hmac, HmacHash;
+import "crypto/secret" take SecretBytes;
+import "crypto/constant_time" take ConstantTimeEqual;
+import "encoding/hex" take HexDecoded;
+import "encoding/utf" take Utf8Encoded;
+import "json" take Json, JsonKind, ParsedJson;
+import "time/clock" take Timing, SystemClock, Instant, MonotonicInstant;
+import "time/duration" take Duration;
+import "collections/ordering" take SortedBy;
+import "strings/parse" take Number;
+
+// Why init data was refused.
+enum InitDataFailure is Error = (
+    // Not init data: no hash, a repeated field, an unreadable user.
+    malformed(reason is string),
+    // The hash does not match: not signed with this bot's token.
+    forged,
+    // Older than the allowed age, by this many seconds.
+    stale(age is int),
+    // auth_date is more than a minute ahead of the clock.
+    future
+);
+
+// Checks init data against one bot's token.
+object InitDataValidation {
+    has secret is @byte;
+    has max_age is Duration;
+    has clock is Timing;
+
+    // Accepts init data signed with token, at most max_age old by clock.
+    InitDataValidation(
+        token is string,
+        max_age is Duration = Duration(seconds: 86400.rat()),
+        clock is Timing = SystemClock()
+    ) {
+        confirm token != "" else throw InitDataFailure.malformed("an empty bot token");
+        secret = Hmac(
+            HmacHash.sha256,
+            SecretBytes(Utf8Encoded("WebAppData").bytes()),
+            Utf8Encoded(token).bytes()
+        ).bytes();
+        self.max_age = max_age;
+        self.clock = clock;
+    }
+
+    // The checked init data; InitDataFailure when it is not genuine and recent.
+    init(data is string) is MiniAppInit {
+        let entries = ParsedQuery(data).parameters().entries();
+        let names is @string = (0..entries.size()).map() -> index {
+            entries.item(index).name();
+        };
+        for 0..names.size() -> index {
+            confirm !names.slice(0, index).contains(names[index])
+                else throw InitDataFailure.malformed("field " + names[index] + " appears twice");
+        }
+        let fields is %string:string = (0..entries.size()).reduce([:]) -> all, index {
+            let one is %string:string = [entries.item(index).name(): entries.item(index).value()];
+            all + one;
+        };
+        confirm fields.has("hash") else throw InitDataFailure.malformed("no hash");
+        confirm fields.has("auth_date") else throw InitDataFailure.malformed("no auth_date");
+        let checked is @string = names.filter() -> name {
+            name != "hash";
+        };
+        let sorted = SortedBy(origin: checked, key: (name is string) is string {
+            name;
+        });
+        let lines is @string = (0..sorted.size()).map() -> index {
+            sorted.item(index) + "=" + fields[sorted.item(index)];
+        };
+        let expected = Hmac(
+            HmacHash.sha256,
+            SecretBytes(secret),
+            Utf8Encoded(lines.join("\n")).bytes()
+        ).bytes();
+        let given = try {
+            HexDecoded(fields["hash"]).bytes();
+        }
+        catch e is Error {
+            throw InitDataFailure.forged;
+        };
+        confirm given.size() == expected.size() && ConstantTimeEqual(given, expected).matches()
+            else throw InitDataFailure.forged;
+        let issued = try {
+            Number(fields["auth_date"]).int();
+        }
+        catch e is Error {
+            throw InitDataFailure.malformed("auth_date is not a number");
+        };
+        let now = clock.instant().unix_duration()::Span::seconds.int();
+        confirm issued <= now + 60 else throw InitDataFailure.future;
+        let age = now - issued;
+        confirm age <= max_age::Span::seconds.int() else throw InitDataFailure.stale(age);
+        MiniAppInit(fields);
+    }
+}
+
+// Init data that passed the check.
+object MiniAppInit {
+    has fields is %string:string;
+
+    // The checked fields.
+    MiniAppInit(fields is %string:string) {
+        self.fields = fields;
+    }
+
+    // The user who opened the Mini App.
+    user() is MiniAppUser {
+        confirm fields.has("user") else throw InitDataFailure.malformed("no user");
+        let parsed = try {
+            ParsedJson(fields["user"]).root();
+        }
+        catch e is Error {
+            throw InitDataFailure.malformed("user is not JSON");
+        };
+        MiniAppUser(parsed);
+    }
+
+    // When Telegram issued it, in Unix seconds.
+    auth_date() is int {
+        Number(fields["auth_date"]).int();
+    }
+
+    // The query id for answerWebAppQuery, or "".
+    query_id() is string {
+        if fields.has("query_id"): fields["query_id"] else: "";
+    }
+
+    // The startapp parameter of the link that opened it, or "".
+    start_param() is string {
+        if fields.has("start_param"): fields["start_param"] else: "";
+    }
+
+    // The chat type it was opened from (private, group, …), or "".
+    chat_type() is string {
+        if fields.has("chat_type"): fields["chat_type"] else: "";
+    }
+}
+
+// The user of a Mini App.
+object MiniAppUser {
+    has json is Json;
+
+    // The user object of the init data.
+    MiniAppUser(json is Json) {
+        confirm json.kind() == JsonKind.object_value && json.has("id")
+            else throw InitDataFailure.malformed("a user without id");
+        self.json = json;
+    }
+
+    // The user's Telegram id.
+    id() is int {
+        json.int("id");
+    }
+
+    // The first name.
+    name() is string {
+        json.maybe("first_name").text() else "";
+    }
+
+    // The @username without @, or "".
+    username() is string {
+        json.maybe("username").text() else "";
+    }
+
+    // The IETF language tag of the user's client, or "".
+    language() is string {
+        json.maybe("language_code").text() else "";
+    }
+}
+
+// A clock at a fixed Unix second, for the tests.
+hidden object FixedSecond does Timing {
+    has second is int;
+
+    FixedSecond(second is int) {
+        self.second = second;
+    }
+
+    instant() is Instant {
+        Instant(origin: Duration(seconds: second.rat()));
+    }
+
+    monotonic_instant() is MonotonicInstant {
+        MonotonicInstant(Duration(seconds: second.rat()));
+    }
+
+    async wait(duration is Duration) is void {}
+}
+
+// Made with Python's hmac for the token below (README, "Tests").
+hidden object Fixture {
+    Fixture();
+
+    token() is string {
+        "123456:TEST-token-for-fixtures";
+    }
+
+    valid() is string {
+        "query_id=AAE1&user=%7B%22id%22%3A9%2C%22first_name%22%3A%22Ada%22%2C%22username%22%3A%22ada%22%2C%22language_code%22%3A%22en%22%7D&auth_date=1765440000&start_param=ref-7&hash=455ddaed60edb0ac6d4a1a70d453418d763419495736de9d076da8dc1cd292e2";
+    }
+}
+
+test "genuine, recent init data is accepted and read" {
+    let fixture = Fixture();
+    let init = InitDataValidation(token: fixture.token(), clock: FixedSecond(1765440000 + 60)).init(
+        fixture.valid()
+    );
+    test.is(init.user().id(), 9);
+    test.is(init.user().username(), "ada");
+    test.is(init.user().language(), "en");
+    test.is(init.query_id(), "AAE1");
+    test.is(init.start_param(), "ref-7");
+    test.is(init.auth_date(), 1765440000);
+    // The order of the fields does not matter.
+    let reordered = "auth_date=1765440000&" + fixture.valid().replace("&auth_date=1765440000", "");
+    test.is(
+        InitDataValidation(token: fixture.token(), clock: FixedSecond(1765440100))
+            .init(reordered)
+            .user()
+            .id(),
+        9
+    );
+}
+
+test "forged, stale, future and malformed init data are refused" {
+    let fixture = Fixture();
+    let at = (data is string, token is string, second is int) is string {
+        try {
+            InitDataValidation(token: token, clock: FixedSecond(second)).init(data);
+            "accepted";
+        }
+        catch InitDataFailure.forged {
+            "forged";
+        }
+        catch InitDataFailure.stale(age) {
+            "stale " + age.string();
+        }
+        catch InitDataFailure.future {
+            "future";
+        }
+        catch InitDataFailure.malformed(reason) {
+            "malformed: " + reason;
+        };
+    };
+    let now = 1765440000 + 60;
+    test.is(at(fixture.valid(), "654321:another-bot", now), "forged");
+    test.is(at(fixture.valid().replace("ref-7", "ref-8"), fixture.token(), now), "forged");
+    test.is(at(fixture.valid().replace("hash=455d", "hash=zz5d"), fixture.token(), now), "forged");
+    test.is(at(fixture.valid(), fixture.token(), 1765440000 + 86401), "stale 86401");
+    test.is(at(fixture.valid(), fixture.token(), 1765440000 - 61), "future");
+    test.is(
+        at(fixture.valid() + "&query_id=AAE2", fixture.token(), now),
+        "malformed: field query_id appears twice"
+    );
+    test.is(at("auth_date=1765440000", fixture.token(), now), "malformed: no hash");
+}

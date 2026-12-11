@@ -1,0 +1,70 @@
+module sessions;
+
+// A Mini App backend's session exchange: POST /session with the init data as
+// its body answers a session token once the data is genuine and recent; GET /me
+// with `Authorization: Bearer <token>` answers who the session belongs to.
+// The bot token stays here; the static frontend (hosted elsewhere) sends only
+// Telegram.WebApp.initData. Sessions live in memory for this sample.
+
+import "pkg/miniapps/src/miniapps" take InitDataValidation, InitDataFailure;
+import "web/routing" take WebRouting, Get, Post;
+import "web/request" take WebRequest;
+import "web/reply" take JsonReply, TextReply;
+import "http/message" take Responding;
+import "http/status" take Status;
+import "json" take Json, JsonField;
+import "crypto/nonce" take SystemEntropy;
+import "encoding/hex" take HexEncoded;
+import "async/atomic" take Atomic;
+
+// The session endpoints of one bot.
+object MiniAppSessions {
+    has validation is InitDataValidation;
+    has sessions is Atomic<%string:Json>;
+
+    // Sessions for init data that validation accepts.
+    MiniAppSessions(validation is InitDataValidation) {
+        self.validation = validation;
+        let empty is %string:Json = [:];
+        sessions = Atomic(empty);
+    }
+
+    // The routes: POST /session and GET /me.
+    routes() is @WebRouting {
+        [Post(path: "/session", endpoint: self.session), Get(path: "/me", endpoint: self.me)];
+    }
+
+    // Exchanges init data for a session token.
+    async session(request is WebRequest) is Responding {
+        let data = await request.text(16384);
+        let init = try {
+            validation.init(data);
+        }
+        catch failure is InitDataFailure {
+            return TextReply(text: "init data refused\n", status: Status.unauthorized);
+        };
+        let user = init.user();
+        let token = HexEncoded(SystemEntropy().bytes(32)).string();
+        let who = Json(
+            JsonField("id", user.id()),
+            JsonField("name", user.name()),
+            JsonField("username", user.username())
+        );
+        let added is %string:Json = [token: who];
+        sessions.replace(sessions.value() + added);
+        JsonReply(
+            value: Json(JsonField("session", token), JsonField("user", who)),
+            status: Status.created
+        );
+    }
+
+    // The session's user.
+    async me(request is WebRequest) is Responding {
+        let header = request.header().maybe("Authorization").text() else "";
+        let token = if header.starts_with("Bearer "): header.slice(7, header.length()) else: "";
+        if token == "" || !sessions.value().has(token) {
+            return TextReply(text: "no session\n", status: Status.unauthorized);
+        }
+        JsonReply(value: sessions.value()[token]);
+    }
+}
