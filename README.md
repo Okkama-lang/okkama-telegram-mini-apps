@@ -4,7 +4,7 @@ Server-side checks for [Telegram Mini Apps](https://core.telegram.org/bots/webap
 accepts `Telegram.WebApp.initData` only when it was signed with the bot's token and is recent, and exchanges it for a
 session of its own. Pure Okkama (0.7.5 or later), on std's HMAC; no native code.
 
-```okkama
+```typescript
 let validation = InitDataValidation(token: Environment().text("TELEGRAM_BOT_TOKEN"));
 let init = validation.init(body);      // InitDataFailure when forged, stale or malformed
 init.user().id();
